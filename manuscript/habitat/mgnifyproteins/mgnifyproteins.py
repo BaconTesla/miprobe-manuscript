@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+MGnify Proteins数据处理脚本
+
+此脚本用于处理MGnify Proteins数据库的生境数据，生成两个映射关系：
+1. ORF到基因组的映射（map_orf_genome）
+2. 基因组到生境的映射（map_genome_biome）
+"""
+
+import pandas as pd
+import json
+from pathlib import Path
+from collections import defaultdict
+
+
+def process_file(filepath: Path) -> tuple[dict, dict]:
+    """
+    读取并处理单个Parquet文件，返回orf_genome和genome_biome的映射关系。
+    
+    Args:
+        filepath: 输入文件路径
+        
+    Returns:
+        tuple: (map_orf_genome, map_genome_biome_part)
+            - map_orf_genome: ORF到基因组的映射字典
+            - map_genome_biome_part: 基因组到生境的映射字典
+    """
+    # 读取Parquet文件
+    df = pd.read_parquet(filepath)
+    df.dropna(inplace=True)
+
+    df.columns = ['orf_id', 'biome_records']
+
+    # --- 数据处理 ---
+    # 1. 一级拆分('##')并展开
+    df_exploded1 = df.assign(biome_records=df['biome_records'].str.split('##')).explode('biome_records')
+
+    # 2. 二级拆分(';')
+    split_records = df_exploded1['biome_records'].str.split(';')
+
+    # 3. 提取biome_id和genomes
+    df_exploded1['biome_id'] = split_records.str[0]
+    df_exploded1['genomes'] = split_records.str[1:]
+    
+    # 4. 二次展开(genomes列表)
+    df_tidy = df_exploded1.explode('genomes').dropna(subset=['genomes'])
+    df_tidy.rename(columns={'genomes': 'genome'}, inplace=True)
+    
+    # --- 构建映射字典 ---
+    # 5. 构建map_orf_genome
+    map_orf_genome = df_tidy.groupby('orf_id')['genome'].apply(list).to_dict()
+
+    # 6. 构建map_genome_biome_part
+    map_genome_biome_part = df_tidy.groupby('genome')['biome_id'].apply(set).to_dict()
+
+    return map_orf_genome, map_genome_biome_part
+
+
+def main():
+    """
+    主函数：处理所有length文件并保存结果。
+    """
+    # 定义路径
+    base_data_path = Path('/mnt/sata2/biome/biome/PeptideDatabase')
+    result_path = Path('/home/jovyan/work/habitat/mgnifyproteins/result')
+    orf_genome_path = result_path / 'map_orf_genome'
+    
+    # 确保输出目录存在
+    orf_genome_path.mkdir(parents=True, exist_ok=True)
+    
+    # 初始化全局映射字典
+    map_genome_biome_total = defaultdict(set)
+    
+    # 处理所有length文件
+    for length in range(28, 101):
+        file_path = base_data_path / f'length_{length}.parquet'
+        print(f"Processing {file_path}...")
+
+        if not file_path.exists():
+            print(f"Warning: File not found, skipping: {file_path}")
+            continue
+
+        # 处理单个文件
+        map_orf_genome, map_genome_biome_part = process_file(file_path)
+        
+        # 合并全局的map_genome_biome
+        for genome, biomes_set in map_genome_biome_part.items():
+            map_genome_biome_total[genome].update(biomes_set)
+
+        # 保存map_orf_genome字典
+        path_map_orf_genome = orf_genome_path / f'length_{length}.json'
+        with open(path_map_orf_genome, 'w', encoding='utf-8') as f:
+            json.dump(map_orf_genome, f, indent=4)
+
+    # 将set转换为list以便JSON序列化
+    final_map_genome_biome = {genome: list(biomes) for genome, biomes in map_genome_biome_total.items()}
+    
+    path_map_genome_biome = result_path / 'map_genome_biome.json'
+    with open(path_map_genome_biome, 'w', encoding='utf-8') as f:
+        json.dump(final_map_genome_biome, f, indent=4)
+
+    print("All files processed and results saved.")
+
+
+if __name__ == "__main__":
+    main()
